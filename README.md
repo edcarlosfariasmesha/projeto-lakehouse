@@ -819,6 +819,7 @@ A função `download_and_extract`:
 
 ---
 
+
 ## 24 Processamento dos arquivos da camada landing para bronze – Regime Tributário
 
 O objetivo do código foi:
@@ -921,3 +922,182 @@ s3a://bronze/rfb/regime_tributario/regime_tributario_lucro_real/
 - Padronização consistente de todos os arquivos de regime tributário.
 
 ---
+
+## 25 Ingestão dos Dados - MDIC(COMEX)
+ 
+
+### Visão Geral
+
+Essa ingestão de arquivos na camada landing foi auotmatizada, os dados são disponibilizados pelo MDIC para o **MinIO** (camada landing) e mantendo controle de concorrência para evitar sobrecarga do servidor.
+
+Os dados baixados servirão como base para processos posteriores de padronização, transformação e análise na arquitetura Lakehouse.
+
+---
+
+### 1 Estrutura de Pastas e Arquivos
+
+- O projeto está organizado em 6 blocos de dados, cada um representando um domínio específico, com subpastas padronizadas para facilitar manutenção e replicação dos pipelines:
+  
+                     
+mdic/  
+│── municipio_ncm/                       # Bloco 1 - Municipio x NCM  
+│   ├── tasks/                           # Conjunto de tarefas da DAG  
+│   │   ├── landing/                     # Scripts de ingestão inicial (dados brutos)  
+│   │   ├── bronze/                      # Padronização e validação inicial  
+│   │   ├── variables/                   # Variáveis e parâmetros reutilizáveis  
+│   │   └── mdic_municipio_ncm.py        # Script principal de ingestão  
+│  
+│   
+│── municipios_estados_estados/          # Bloco 2 – Municípios e Estados  
+│── municipios_estados_municipios/         
+│  
+│── pais_ncm/                            # Bloco 3 – Países por NCM  
+│  
+│── paises_blocos_blocos/                # Bloco 4 – Países e blocos econômicos     
+│── paises_blocos_paises/                  
+│  
+│── produtos_cgce/                       # Bloco 5 – Produtos  
+│── produtos_cuci/                         
+│── produtos_fa/                           
+│── produtos_isic/                         
+│── produtos_isicxcuci/                    
+│── produtos_nbxmncm/                      
+│── produtos_ncm/                          
+│── produtos_ppe/                          
+│── produtos_ppi/                          
+│── produtos_sh/                           
+│── produtos_uencm/                        
+│  
+│── via_urf_urf/                         # Bloco 6 – Vias de transporte e URF    
+│── via_urf_via/                           
+
+
+- Cada bloco possui a mesma estrutura interna de subpastas que o Bloco 1 (tasks/landing, tasks/bronze, tasks/variables, etc.), garantindo padronização entre todos os pipelines.
+
+- Essa organização facilita:
+
+   - Localização rápida dos scripts e dados;
+
+   - Reaproveitamento de variáveis e funções comuns;
+
+   - Escalabilidade e manutenção futura do projeto.
+
+### 2 URLs dos  Arquivos
+
+- Os dados baixados servirão como base para processos posteriores de padronização, transformação e análise na arquitetura Lakehouse.
+  - Bloco  1 e 2 são urls de arquivos .csv que foram obtidos diretamente do site do MDIC, referentes aos anos de 2015 a 2025.
+
+### 3 Estrutura do Código de Ingestão
+
+- O código utiliza Python assíncrono (asyncio + aiohttp) para downloads eficientes:
+
+a - Controle de concorrência
+
+~~~
+
+MAX_CONCURRENT_DOWNLOADS = 
+sem = asyncio.Semaphore(MAX_CONCURRENT_DOWNLOADS)
+
+~~~
+
+Permite baixar a quantidade de arquivos que foram definidos de forma simultanea, evitando sobrecarga do servidor.
+
+b - Função _download
+
+- Baixa cada arquivo CSV com tratamento de erros e retries.
+
+- Verifica:
+
+  - Status HTTP (200 OK)
+  - Tipo de conteúdo (text/csv ou application/octet-stream)
+  - Tamanho do arquivo
+
+- Salva o arquivo na pasta local download/.
+
+d - Função main
+
+- Cria a pasta local download/ se não existir.
+- Executa os downloads assíncronos de todos os arquivos.
+- Filtra arquivos baixados com sucesso e envia para o MinIO, na pasta landing/mdic/municipio_ncm/.
+- Limpa a pasta local após o upload.
+
+### 4 Resultado do Processo
+
+- Todos os arquivos CSV do período 2015-2025 foram baixados com sucesso.
+- Arquivos enviados para MinIO (camada landing): landing/mdic/municipio_ncm/.
+- A pasta local download/ é removida após a execução.
+
+### 5 Integração com Airflow
+
+- O arquivo da DAG correspondente foi configurado para que o Airflow orquestre a execução da ingestão.
+
+- Permite:
+
+  - Agendamento automático
+  - Monitoramento e logs
+  - Controle de falhas e retries
+
+- Com isso, os dados ficam disponíveis no MinIO (camada landing) para etapas seguintes de padronização, transformação e armazenamento em Delta Lake (camada bronze).
+
+### 7 Dependências
+
+- Python 3.12+
+- aiohttp
+- asyncio
+- MinIO Python SDK (minio)
+- logging
+---
+
+## 26 Camada Bronze - MDIC
+
+- Este código tem como objetivo padronizar e armazenar os dados brutos em formato Delta Lake na camada bronze da arquitetura em camadas (Medallion).
+
+🔹 Passos principais
+
+### 1 Funções auxiliares de limpeza de texto
+
+- remover_acentos(txt: str)
+    - Remove acentos e caracteres especiais dos textos, garantindo maior consistência nos dados.  
+- limpar_texto(txt: str)
+    - Utiliza a função acima, converte todo texto para minúsculo, remove espaços extras e aspas (").
+
+Essas funções ajudam a padronizar textos que podem vir de fontes diferentes com grafias inconsistentes.
+
+### 2 Registro das funções como UDFs no Spark
+
+- limpar_udf = udf(limpar_texto, StringType())
+    - Essa etapa transforma a função Python em uma UDF (User Defined Function), permitindo aplicar a limpeza diretamente nas colunas de um DataFrame Spark.
+
+### 3 Padronização dos nomes das colunas
+
+- Converte todos os nomes de colunas para minúsculo.
+- Remove acentos.
+- Substitui espaços por underscore (_).
+
+🔎 Exemplo: Nome do Município → nome_do_municipio.
+
+Isso evita problemas em consultas SQL e mantém um padrão uniforme na base.
+
+### 4 Padronização dos valores de texto em colunas string
+
+- Todas as colunas do tipo string passam pela função limpar_udf.
+- Isso garante que os dados textuais tenham sempre o mesmo formato (sem acentos, em minúsculo e sem aspas).
+
+🔎 Exemplo: "São Paulo" → sao paulo.
+
+### 5 Gravação dos dados em Delta Lake (camada bronze)
+
+- O DataFrame processado é salvo em formato Delta.
+- Utiliza mode("overwrite") com overwriteSchema=true para garantir que o schema atualizado seja mantido.
+
+Isso assegura que os dados brutos, já padronizados, fiquem disponíveis de forma eficiente para consultas e próximas transformações.
+
+### 6 Registro de logs
+
+ - logger.info grava mensagens informando:
+
+    - O caminho em que o arquivo foi salvo.
+    - O total de linhas processadas.
+
+Isso ajuda no monitoramento e auditoria do pipeline.
+
